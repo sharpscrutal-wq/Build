@@ -32,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,6 +40,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
+
+    private static final String APP_BUILD = "3";
 
     private static final String DEFAULT_ENDPOINT = "https://api.openai.com/v1/chat/completions";
     private static final String DEFAULT_MODEL = "gpt-4o-mini";
@@ -234,6 +237,7 @@ public class MainActivity extends Activity {
 
     private String infoJson() throws Exception {
         return new JSONObject()
+                .put("build", APP_BUILD)
                 .put("android", Build.VERSION.RELEASE)
                 .put("sdk", Build.VERSION.SDK_INT)
                 .put("model", Build.MODEL)
@@ -252,49 +256,93 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    private void scanDirJava(File rootDir, Set<String> out) {
+        File[] kids = null;
+        try {
+            kids = rootDir.listFiles();
+        } catch (Throwable ignored) {
+        }
+
+        if (kids == null) return;
+
+        for (File d : kids) {
+            if (!d.isDirectory()) continue;
+            String dn = d.getName();
+
+            if (DIR_RX.matcher(dn).find()) out.add(d.getAbsolutePath());
+
+            if (APP_RX.matcher(dn).find()) {
+                out.add(d.getAbsolutePath());
+
+                File[] inner = null;
+                try {
+                    inner = d.listFiles();
+                } catch (Throwable ignored) {
+                }
+
+                if (inner == null) continue;
+
+                for (File c : inner) {
+                    if (!c.isDirectory()) continue;
+                    String cn = c.getName();
+
+                    if (DIR_RX.matcher(cn).find() || cn.equalsIgnoreCase("scripts")) {
+                        out.add(c.getAbsolutePath());
+                    }
+                }
+            }
+        }
+    }
+
+    // Cadangan kalau izin storage belum aktif: baca daftar folder lewat su.
+    private void scanDirRoot(Set<String> out) {
+        String base = "/sdcard";
+
+        String listing = sh("ls -1 '" + base + "' 2>/dev/null", true);
+        if (listing == null || listing.isEmpty() || listing.startsWith("error:")) return;
+
+        String[] lines = listing.split("\n");
+
+        for (String raw : lines) {
+            String name = raw.trim();
+            if (name.isEmpty()) continue;
+
+            if (DIR_RX.matcher(name).find()) {
+                out.add(base + "/" + name);
+            }
+        }
+
+        for (String raw : lines) {
+            String name = raw.trim();
+            if (name.isEmpty()) continue;
+            if (!APP_RX.matcher(name).find()) continue;
+
+            out.add(base + "/" + name);
+
+            String inner = sh("ls -1 '" + base + "/" + name + "' 2>/dev/null", true);
+            if (inner == null || inner.isEmpty() || inner.startsWith("error:")) continue;
+
+            String[] kids = inner.split("\n");
+            for (String k : kids) {
+                String kname = k.trim();
+                if (kname.isEmpty()) continue;
+
+                if (DIR_RX.matcher(kname).find() || kname.equalsIgnoreCase("scripts")) {
+                    out.add(base + "/" + name + "/" + kname);
+                }
+            }
+        }
+    }
+
     private List<String> scanPaths() {
         Set<String> out = new LinkedHashSet<String>();
 
         for (String r : roots()) {
-            File rootDir = new File(r);
-            File[] kids = null;
+            scanDirJava(new File(r), out);
+        }
 
-            try {
-                kids = rootDir.listFiles();
-            } catch (Throwable ignored) {
-            }
-
-            if (kids == null) continue;
-
-            for (File d : kids) {
-                if (!d.isDirectory()) continue;
-                String dn = d.getName();
-
-                if (DIR_RX.matcher(dn).find()) {
-                    out.add(d.getAbsolutePath());
-                }
-
-                if (APP_RX.matcher(dn).find()) {
-                    out.add(d.getAbsolutePath());
-
-                    File[] inner = null;
-                    try {
-                        inner = d.listFiles();
-                    } catch (Throwable ignored) {
-                    }
-
-                    if (inner == null) continue;
-
-                    for (File c : inner) {
-                        if (!c.isDirectory()) continue;
-                        String cn = c.getName();
-
-                        if (DIR_RX.matcher(cn).find() || cn.equalsIgnoreCase("scripts")) {
-                            out.add(c.getAbsolutePath());
-                        }
-                    }
-                }
-            }
+        if (out.isEmpty()) {
+            scanDirRoot(out);
         }
 
         return new ArrayList<String>(out);
@@ -302,6 +350,8 @@ public class MainActivity extends Activity {
 
     // ---- apps --------------------------------------------------------------
 
+    // Semua aplikasi dikembalikan; kandidat executor diletakkan di depan supaya
+    // dropdown tidak pernah kosong walaupun nama executornya tidak cocok pola.
     private String appsJson() throws Exception {
         JSONArray arr = new JSONArray();
 
@@ -310,41 +360,86 @@ public class MainActivity extends Activity {
 
         List<ResolveInfo> list = getPackageManager().queryIntentActivities(mainIntent, 0);
 
+        Set<String> seen = new LinkedHashSet<String>();
+        List<JSONObject> matched = new ArrayList<JSONObject>();
+        List<JSONObject> rest = new ArrayList<JSONObject>();
+
         for (ResolveInfo ri : list) {
+            if (ri == null || ri.activityInfo == null) continue;
+
             String pkg = ri.activityInfo.packageName;
-            if (pkg.equals(getPackageName())) continue;
+            if (pkg == null || pkg.equals(getPackageName())) continue;
+            if (seen.contains(pkg)) continue;
+            seen.add(pkg);
 
             String label;
             try {
-                label = String.valueOf(ri.loadLabel(getPackageManager()));
+                CharSequence cs = ri.loadLabel(getPackageManager());
+                label = (cs == null) ? pkg : cs.toString();
             } catch (Throwable t) {
                 label = pkg;
             }
 
-            if (APP_RX.matcher(label).find()
+            JSONObject row = new JSONObject();
+            row.put("pkg", pkg);
+            row.put("label", label);
+
+            String lowLabel = label.toLowerCase(Locale.US);
+            String lowPkg = pkg.toLowerCase(Locale.US);
+
+            boolean hit = APP_RX.matcher(label).find()
                     || APP_RX.matcher(pkg).find()
-                    || label.toLowerCase().contains("exec")) {
-                arr.put(new JSONObject().put("pkg", pkg).put("label", label));
+                    || lowLabel.contains("exec")
+                    || lowLabel.contains("exploit")
+                    || lowPkg.contains("exec");
+
+            if (hit) {
+                matched.add(row);
+            } else if (rest.size() < 200) {
+                rest.add(row);
             }
         }
+
+        for (JSONObject o : matched) arr.put(o);
+        for (JSONObject o : rest) arr.put(o);
 
         return new JSONObject().put("apps", arr).toString();
     }
 
+    // Tiga tingkat: intent biasa, monkey lewat root, monkey tanpa root.
     private String launchJson(String pkg) throws Exception {
-        if (pkg == null || pkg.isEmpty()) return err("package kosong");
+        if (pkg == null || pkg.trim().isEmpty()) return err("package kosong");
 
-        Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
-        if (i == null) return err("tidak bisa membuka " + pkg);
+        String target = pkg.trim();
 
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Intent i = getPackageManager().getLaunchIntentForPackage(target);
 
-        try {
-            startActivity(i);
-            return new JSONObject().put("ok", true).toString();
-        } catch (Throwable t) {
-            return err("launch gagal: " + t.getMessage());
+        if (i != null) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                startActivity(i);
+                return new JSONObject().put("ok", true).put("via", "intent").toString();
+            } catch (Throwable t) {
+                // lanjut ke monkey
+            }
         }
+
+        String cmd = "monkey -p '" + target + "' -c android.intent.category.LAUNCHER 1";
+
+        String outRoot = sh(cmd, true);
+        if (outRoot.toLowerCase(Locale.US).contains("events injected")) {
+            return new JSONObject().put("ok", true).put("via", "monkey-root").toString();
+        }
+
+        String outUser = sh(cmd, false);
+        if (outUser.toLowerCase(Locale.US).contains("events injected")) {
+            return new JSONObject().put("ok", true).put("via", "monkey").toString();
+        }
+
+        String detail = (outRoot == null || outRoot.isEmpty()) ? outUser : outRoot;
+
+        return err("tidak bisa membuka " + target + " :: "
+                + detail.substring(0, Math.min(160, detail.length())));
     }
 
     // ---- scripts -----------------------------------------------------------
@@ -359,7 +454,7 @@ public class MainActivity extends Activity {
         String base = (s == null) ? "" : s.trim();
         if (base.isEmpty()) base = "script";
         base = base.replaceAll("[^A-Za-z0-9_.-]", "_");
-        if (!base.toLowerCase().endsWith(".lua")) base = base + ".lua";
+        if (!base.toLowerCase(Locale.US).endsWith(".lua")) base = base + ".lua";
         return base;
     }
 
@@ -494,7 +589,7 @@ public class MainActivity extends Activity {
         String model = sp.getString("model", DEFAULT_MODEL);
 
         if (key == null || key.trim().isEmpty()) {
-            return err("API key belum diisi - buka tombol API");
+            return err("API key belum diisi - buka tab Setting");
         }
 
         JSONArray messages = a.optJSONArray("messages");
@@ -538,14 +633,16 @@ public class MainActivity extends Activity {
             String text = sb.toString();
 
             if (code < 200 || code >= 300) {
-                return err("HTTP " + code + ": " + text.substring(0, Math.min(400, text.length())));
+                return err("HTTP " + code + ": "
+                        + text.substring(0, Math.min(400, text.length())));
             }
 
             JSONObject json = new JSONObject(text);
             JSONArray choices = json.optJSONArray("choices");
 
             if (choices == null || choices.length() == 0) {
-                return err("respon kosong: " + text.substring(0, Math.min(200, text.length())));
+                return err("respon kosong: "
+                        + text.substring(0, Math.min(200, text.length())));
             }
 
             String content = "";
