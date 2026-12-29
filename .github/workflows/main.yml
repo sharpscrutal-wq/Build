@@ -15,20 +15,35 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      # Runner GitHub sudah punya Android SDK. Tidak pakai setup-android:
+      # action itu mencoba menginstal paket legacy "tools" yang sudah tidak
+      # ada di cmdline-tools baru, dan sdkmanager keluar dengan exit 1.
+      - name: Android SDK (preinstalled)
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          ls "$ANDROID_HOME" || true
+          ls "$ANDROID_HOME/platforms" || true
+          ls "$ANDROID_HOME/build-tools" || true
 
-      - name: SDK components
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          SDKMGR=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1)
+          echo "sdkmanager: $SDKMGR"
+
+          if [ -n "$SDKMGR" ]; then
+            # lisensi + komponen yang dibutuhkan; kegagalan di sini tidak fatal
+            # karena runner biasanya sudah memilikinya
+            (yes | "$SDKMGR" --licenses >/dev/null 2>&1) || true
+            "$SDKMGR" --install "platforms;android-34" "build-tools;34.0.0" \
+              >/dev/null 2>&1 || true
+          fi
+
+          echo "--- setelah pastikan"
+          ls "$ANDROID_HOME/platforms" || true
+          ls "$ANDROID_HOME/build-tools" || true
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Toolchain
-        run: |
-          java -version
-          gradle --version
-          echo "ANDROID_HOME=$ANDROID_HOME"
 
       - name: Build debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
